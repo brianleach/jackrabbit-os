@@ -3,9 +3,12 @@ package com.resonolabs.voice;
 import android.app.Activity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
 import android.widget.FrameLayout;
 
 import com.resonolabs.feature.voice.VoicePageView;
+import com.resonolabs.feature.voice.VoiceSessionHandoff;
+import com.resonolabs.feature.voiceeleven.ElevenVoicePageView;
 import com.resonolabs.feature.settings.SettingsPanelView;
 import com.resonolabs.feature.settings.ManagementPairingSource;
 import com.resonolabs.feature.cards.CardsPageView;
@@ -20,7 +23,10 @@ import com.resonolabs.runtime.host.RuntimeCreationImportClient;
 import com.resonolabs.feature.creationimport.CreationImportView;
 
 final class ProductRootView extends FrameLayout {
+    /** Spike: exactly one of {@code voice} / {@code elevenVoice} is non-null; {@code voicePage} is that view. */
     private final VoicePageView voice;
+    private final ElevenVoicePageView elevenVoice;
+    private final View voicePage;
     private final SettingsPanelView settings;
     private final CardsPageView cards;
     private final ProductChromeView chrome;
@@ -48,8 +54,25 @@ final class ProductRootView extends FrameLayout {
     ) {
         super(activity);
         motor = new R1MotorServiceClient(activity);
-        voice = new VoicePageView(activity, this::openCameraHandoff);
-        camera = new CameraHandoffPage(activity, motor, voice, this::returnFromCamera);
+        if (BuildConfig.VOICE_ELEVEN) {
+            // Spike: ElevenLabs agent page. It carries no image handoff, so the camera
+            // page gets an unavailable handoff and never enters handoff mode.
+            voice = null;
+            elevenVoice = new ElevenVoicePageView(activity, BuildConfig.ELEVEN_API_KEY,
+                    BuildConfig.ELEVEN_AGENT_ID);
+            voicePage = elevenVoice;
+            camera = new CameraHandoffPage(activity, motor, new VoiceSessionHandoff() {
+                @Override public boolean isAvailable() { return false; }
+                @Override public boolean submitImage(byte[] image, String mimeType, String filename) {
+                    return false;
+                }
+            }, this::returnFromCamera);
+        } else {
+            voice = new VoicePageView(activity, this::openCameraHandoff);
+            elevenVoice = null;
+            voicePage = voice;
+            camera = new CameraHandoffPage(activity, motor, voice, this::returnFromCamera);
+        }
         camera.setVisibility(GONE);
         cards = new CardsPageView(activity, this::openVoice, this::showCreation);
         cards.setVisibility(GONE);
@@ -63,7 +86,7 @@ final class ProductRootView extends FrameLayout {
         settings = new SettingsPanelView(activity, this::closeSettings, restart,
                 this::openCreationImport, managementPairing, openAiSource);
         settings.setVisibility(GONE);
-        addView(voice, match());
+        addView(voicePage, match());
         addView(cards, match());
         addView(camera, match());
         addView(runner, match());
@@ -83,7 +106,7 @@ final class ProductRootView extends FrameLayout {
 
     private void openSettings() {
         settingsOpen = true;
-        voice.setVisibility(GONE);
+        voicePage.setVisibility(GONE);
         cards.setVisibility(GONE);
         cards.stop();
         chrome.setVisibility(GONE);
@@ -93,14 +116,14 @@ final class ProductRootView extends FrameLayout {
 
     private void openRunner() {
         runnerOpen = true;
-        voice.setVisibility(GONE); cards.setVisibility(GONE); chrome.setVisibility(GONE);
+        voicePage.setVisibility(GONE); cards.setVisibility(GONE); chrome.setVisibility(GONE);
         runner.setVisibility(VISIBLE); runner.opened(); runner.requestFocus();
     }
 
     private void closeRunner() {
         runnerOpen = false; runner.setVisibility(GONE); chrome.setVisibility(VISIBLE);
         if (cardsOpen) { cards.setVisibility(VISIBLE); cards.start(); cards.requestFocus(); }
-        else { voice.setVisibility(VISIBLE); voice.requestFocus(); }
+        else { voicePage.setVisibility(VISIBLE); voicePage.requestFocus(); }
     }
 
     private void closeSettings() {
@@ -112,8 +135,8 @@ final class ProductRootView extends FrameLayout {
             cards.start();
             cards.requestFocus();
         } else {
-            voice.setVisibility(VISIBLE);
-            voice.requestFocus();
+            voicePage.setVisibility(VISIBLE);
+            voicePage.requestFocus();
         }
     }
 
@@ -136,7 +159,7 @@ final class ProductRootView extends FrameLayout {
     private void openCards() {
         cardsOpen = true;
         chrome.showCards(true);
-        voice.setVisibility(GONE);
+        voicePage.setVisibility(GONE);
         cards.setVisibility(VISIBLE);
         cards.start();
         cards.requestFocus();
@@ -147,8 +170,8 @@ final class ProductRootView extends FrameLayout {
         chrome.showCards(false);
         cards.stop();
         cards.setVisibility(GONE);
-        voice.setVisibility(VISIBLE);
-        voice.requestFocus();
+        voicePage.setVisibility(VISIBLE);
+        voicePage.requestFocus();
     }
 
     private void showCreation(boolean visible) {
@@ -158,14 +181,14 @@ final class ProductRootView extends FrameLayout {
 
     private void openCameraHandoff() {
         cameraOpen = true;
-        voice.setVisibility(GONE); cards.setVisibility(GONE); chrome.setVisibility(GONE);
+        voicePage.setVisibility(GONE); cards.setVisibility(GONE); chrome.setVisibility(GONE);
         camera.setVisibility(VISIBLE); camera.startHandoff(); camera.requestFocus();
     }
 
     private void openCamera() {
         if (settingsOpen || cameraOpen) return;
         cameraOpen = true;
-        voice.setVisibility(GONE); cards.setVisibility(GONE); chrome.setVisibility(GONE);
+        voicePage.setVisibility(GONE); cards.setVisibility(GONE); chrome.setVisibility(GONE);
         camera.setVisibility(VISIBLE); camera.startPreview(); camera.requestFocus();
     }
 
@@ -175,7 +198,7 @@ final class ProductRootView extends FrameLayout {
         if (cardsOpen) {
             cards.setVisibility(VISIBLE); cards.start(); cards.requestFocus();
         } else {
-            voice.setVisibility(VISIBLE); voice.requestFocus();
+            voicePage.setVisibility(VISIBLE); voicePage.requestFocus();
         }
     }
 
@@ -248,11 +271,13 @@ final class ProductRootView extends FrameLayout {
         else if (runnerOpen) runner.onInput(intent);
         else if (settingsOpen) settings.onInput(intent);
         else if (cardsOpen) cards.onInput(intent);
+        else if (elevenVoice != null) elevenVoice.onInput(intent);
         else voice.onInput(intent);
     }
 
     void close() {
-        voice.close();
+        if (elevenVoice != null) elevenVoice.close();
+        else voice.close();
         cards.close();
         camera.close();
         creationImport.close();

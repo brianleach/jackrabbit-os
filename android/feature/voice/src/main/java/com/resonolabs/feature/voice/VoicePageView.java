@@ -17,6 +17,9 @@ import com.resonolabs.ui.input.UiInputIntent;
 
 import org.json.JSONObject;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /** Real Voice page. Every visible state is driven by the native/provider session. */
 public final class VoicePageView extends View implements AutoCloseable, VoiceSessionHandoff {
     private static final String LOG_TAG = "VoicePageView";
@@ -35,6 +38,10 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
     private String sessionId = "";
     private String lastUserUtterance = "";
     private long userUtteranceId = 0;
+    private static final String LATENCY_TAG = "VoiceLatency";
+    private final Map<String, String> latencyToolNames = new HashMap<>();
+    private boolean awaitingFirstText;
+    private boolean awaitingFirstAudio;
     private final RealtimeResponseCoordinator responseCoordinator;
     private final RealtimeToolCallQueue toolCallQueue = new RealtimeToolCallQueue();
     private final Runnable openHandoff;
@@ -120,6 +127,10 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
         sessionId = "";
         lastUserUtterance = "";
         userUtteranceId = 0;
+        latencyToolNames.clear();
+        awaitingFirstText = false;
+        awaitingFirstAudio = false;
+        logLatency("session_start", null);
         responseCoordinator.reset();
         toolCallQueue.reset();
         clearPendingModeTool();
@@ -136,6 +147,7 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
             @Override public void onLive() {
                 activity.runOnUiThread(() -> {
                     sessionState.live();
+                    logLatency("connected", null);
                     transcript = "I’m listening";
                     if (pendingConnectGreeting != null && peer != null) {
                         responseCoordinator.request(pendingConnectGreeting);
@@ -176,7 +188,9 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
         try {
             JSONObject event = new JSONObject(json);
             String type = event.optString("type");
+            VoiceSessionStateTracker.State priorState = sessionState.state();
             sessionState.onRealtimeEvent(type);
+            noteLatencyEvent(type, priorState);
             if ("response.created".equals(type)) responseCoordinator.onResponseCreated();
             else if ("response.done".equals(type)) {
                 responseCoordinator.onResponseDone();
@@ -227,6 +241,7 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
     }
 
     private void stopSession() {
+        logLatency("session_end", null);
         removeCallbacks(completionPoll);
         clearPendingModeTool();
         // Close WebRTC peer immediately for instant audio stop
@@ -447,6 +462,58 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
         }
     }
 
+    /**
+     * Emits one monotonic cross-provider latency marker. Instrumentation only; no behavior.
+     * Format is shared with the parallel ElevenLabs path so both can be diffed by
+     * android/scripts/voice_latency_report.py.
+     */
+    private void logLatency(String event, String extra) {
+        Log.i(LATENCY_TAG, "path=openai event=" + event
+                + " t=" + (System.nanoTime() / 1_000_000L)
+                + " session=" + sessionId
+                + (extra == null || extra.isEmpty() ? "" : " " + extra));
+    }
+
+    /** Maps raw realtime event types onto the shared latency vocabulary. No behavior. */
+    private void noteLatencyEvent(String type, VoiceSessionStateTracker.State priorState) {
+        switch (type) {
+            case "input_audio_buffer.speech_started" -> {
+                if (priorState == VoiceSessionStateTracker.State.RESPONDING) {
+                    logLatency("interrupted", null);
+                }
+            }
+            case "input_audio_buffer.speech_stopped" -> {
+                logLatency("user_speech_end", null);
+                awaitingFirstText = true;
+                awaitingFirstAudio = true;
+            }
+            case "response.audio.delta", "response.output_audio.delta" -> {
+                if (awaitingFirstAudio) {
+                    awaitingFirstAudio = false;
+                    logLatency("agent_first_audio", null);
+                }
+            }
+            case "response.audio_transcript.delta", "response.output_audio_transcript.delta" -> {
+                if (awaitingFirstText) {
+                    awaitingFirstText = false;
+                    logLatency("agent_first_text", null);
+                }
+                // WebRTC carries assistant audio on the media track, so response.audio.delta
+                // may never reach the data channel. Fall back to the transcript delta and
+                // tag it so the fallback is visible in the logs.
+                if (awaitingFirstAudio) {
+                    awaitingFirstAudio = false;
+                    logLatency("agent_first_audio", "source=transcript_delta");
+                }
+            }
+            case "response.done" -> {
+                awaitingFirstText = true;
+                awaitingFirstAudio = true;
+            }
+            default -> { }
+        }
+    }
+
     private void callTool(JSONObject event) {
         if (runtimeClient == null || peer == null) return;
         String name = event.optString("name", "");
@@ -464,6 +531,8 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
                 completion.complete();
                 return;
             }
+            latencyToolNames.put(callId, name);
+            logLatency("tool_start", "tool=" + name);
             runtimeClient.callTool(activity, sessionId, callId, lastUserUtterance, userUtteranceId, name, toolArguments, new RuntimeVoiceClient.ToolCallback() {
                 @Override public void onResult(String output, JSONObject sessionUpdate) {
                     if (sessionUpdate != null) {
@@ -571,6 +640,8 @@ public final class VoicePageView extends View implements AutoCloseable, VoiceSes
     }
 
     private void sendToolOutput(String callId, String output) {
+        String latencyTool = latencyToolNames.remove(callId);
+        if (latencyTool != null) logLatency("tool_end", "tool=" + latencyTool);
         if (peer == null) return;
         try {
             boolean outputSent = peer.sendRealtimeEvent(new JSONObject()

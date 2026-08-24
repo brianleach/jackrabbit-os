@@ -11,6 +11,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // LiveKit (pulled in by io.elevenlabs:elevenlabs-android) resolves
+        // com.github.davidliu:audioswitch from JitPack only. Scoped to that
+        // single group so nothing else can be sourced from JitPack.
+        maven {
+            url = uri("https://jitpack.io")
+            content { includeGroup("com.github.davidliu") }
+        }
     }
 }
 
@@ -23,6 +30,7 @@ include(
     ":core:motor",
     ":feature:settings",
     ":feature:voice",
+    ":feature:voice-eleven",
     ":feature:cards",
     ":feature:calendar",
     ":feature:tasks",
